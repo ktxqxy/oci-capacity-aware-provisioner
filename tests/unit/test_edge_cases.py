@@ -279,7 +279,7 @@ def test_fake_gateway_reports_a_missing_instance_as_not_found(gateway: FakeOciGa
 
 
 def test_timeout_notification_fires_when_the_budget_runs_out(
-    config_document, state_store, tmp_path
+    config_document, state_store, monkeypatch
 ):
     """The one notification that fires without either success or a fatal error."""
     import httpx
@@ -316,8 +316,12 @@ def test_timeout_notification_fires_when_the_budget_runs_out(
         shutdown=ShutdownSignal(),
         use_capacity_report=False,
     )
-    # A zero-length budget: one round runs, then the deadline forbids waiting.
-    object.__setattr__(config.retry, "max_runtime_hours", 0.0001)
+    # Keep preflight/fsync latency out of this notification test. One offline
+    # round completes, then a deterministic budget gate forbids another wait.
+    monkeypatch.setattr(
+        "oci_capacity_provisioner.provisioner.RunDeadline.allows_wait",
+        lambda self, delay: False,
+    )
     outcome = provisioner.run()
 
     assert isinstance(outcome, LaunchOutcome)
@@ -400,7 +404,7 @@ def test_vnic_lookup_failure_does_not_fail_the_run(config, state_store):
     assert outcome.vnic is None
 
 
-def test_wait_for_running_failure_still_reports_success(config, state_store):
+def test_wait_for_running_failure_reports_created_pending_not_success(config, state_store):
     gateway = FakeOciGateway(
         Scenario(
             compartment_id=EXAMPLE_COMPARTMENT,
@@ -422,8 +426,17 @@ def test_wait_for_running_failure_still_reports_success(config, state_store):
         use_capacity_report=False,
     )
     outcome = provisioner.run(single_round=True)
-    assert outcome.succeeded
+    assert not outcome.succeeded
+    assert outcome.fatal
+    assert outcome.error_category == "CREATED_PENDING"
     assert outcome.instance is not None
+    assert len(gateway.launch_calls) == 1
+    from oci_capacity_provisioner.state import request_fingerprint
+
+    state = state_store.load(request_fingerprint(config, gateway.scenario.image_id))
+    assert state.instance_id == outcome.instance.id
+    assert state.pending["status"] == "ACCEPTED"
+    assert state.terminal_reason == "created_pending"
 
 
 def test_a_failed_duplicate_check_never_launches(config, state_store):
@@ -456,8 +469,8 @@ def test_a_failed_duplicate_check_never_launches(config, state_store):
         return original(compartment_id, display_name=display_name)
 
     gateway.list_instances = flaky  # type: ignore[method-assign]
-    outcome = provisioner.run(single_round=True)
-    assert not outcome.succeeded
+    with pytest.raises(PrecheckError, match="Duplicate query failed"):
+        provisioner.run(single_round=True)
     assert gateway.launch_calls == []
 
 
@@ -485,7 +498,7 @@ def test_an_unreadable_compartment_stops_preflight_with_guidance(config, state_s
     )
     with pytest.raises(PrecheckError) as excinfo:
         provisioner.run(single_round=True)
-    assert "already exists" in excinfo.value.message
+    assert "incomplete or unmeasured" in excinfo.value.message
     assert gateway.launch_calls == []
 
 

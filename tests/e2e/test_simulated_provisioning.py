@@ -156,15 +156,16 @@ def test_full_provisioning_flow(workspace: dict):
     assert events.count("launch.attempt") == 3
     assert "run.succeeded" in events
 
-    # 10-12. A second run finds the instance and sends no launch request.
+    # A second CLI run fails closed at the doctor gate on the live same-name
+    # resource; name/specs alone are not provenance. It must not send a launch.
     second = run(workspace, "launch", "--once")
-    assert second.returncode == 0, second.stdout + second.stderr
-    assert "already exists" in second.stdout
+    assert second.returncode == int(ExitCode.PRECHECK_FAILED), second.stdout + second.stderr
+    assert "duplicate.instance" in second.stdout
     assert len(scenario_state(workspace)["instances"]) == 1
 
     second_events = [event["event"] for event in log_events(workspace)]
     assert second_events.count("launch.attempt") == 3  # unchanged: nothing new was sent
-    assert "run.already_exists" in second_events
+    assert "run.already_exists" not in second_events
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +180,17 @@ def test_status_after_a_successful_launch(workspace: dict):
     assert "RUNNING" in status.stdout
     assert "203.0.113.42" in status.stdout
     assert AD3 in status.stdout
+
+
+def test_dry_run_after_creation_reports_recovery_without_new_send(workspace: dict):
+    assert run(workspace, "launch", "--once").returncode == 0
+    scenario_before = workspace["scenario"].read_bytes()
+    result = run(workspace, "launch", "--dry-run", "--skip-doctor")
+    assert result.returncode == int(ExitCode.PRECHECK_FAILED)
+    assert "Recovery only" in result.stdout
+    assert "No LaunchInstance request was sent" in result.stdout
+    assert "IndexError" not in result.stderr
+    assert workspace["scenario"].read_bytes() == scenario_before
 
 
 def test_status_before_anything_exists(workspace: dict):
@@ -284,6 +296,8 @@ def test_second_process_is_refused_while_one_holds_the_lock(workspace: dict):
         second = run(workspace, "launch", "--once", timeout=60)
         assert second.returncode == int(ExitCode.ALREADY_LOCKED)
         assert "lock" in (second.stdout + second.stderr).lower()
+        dry = run(workspace, "launch", "--dry-run", "--skip-doctor", timeout=60)
+        assert dry.returncode == int(ExitCode.ALREADY_LOCKED)
     finally:
         first.send_signal(signal.SIGTERM)
         first.wait(timeout=60)

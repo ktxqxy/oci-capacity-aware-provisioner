@@ -37,7 +37,7 @@ from oci_capacity_provisioner.errors import ProvisionerError
 from oci_capacity_provisioner.locking import RunLock
 from oci_capacity_provisioner.logging_setup import configure_logging, shutdown_logging
 from oci_capacity_provisioner.models import CheckStatus, ProvisionerConfig
-from oci_capacity_provisioner.oci_gateway import OciGateway, build_gateway
+from oci_capacity_provisioner.oci_gateway import OciGateway, build_gateway, deny_online
 from oci_capacity_provisioner.provisioner import (
     Provisioner,
     ShutdownRequested,
@@ -45,7 +45,7 @@ from oci_capacity_provisioner.provisioner import (
     SignalInstaller,
     build_dry_run_request,
 )
-from oci_capacity_provisioner.redaction import mask_ocid
+from oci_capacity_provisioner.redaction import mask_ocid, redact_text
 from oci_capacity_provisioner.state import StateStore, request_fingerprint
 from oci_capacity_provisioner.ui import (
     ConsoleReporter,
@@ -89,17 +89,18 @@ def _fail(exc: ProvisionerError) -> None:
     if exc.remedy:
         err_console.print(f"[warn]Fix:[/warn] {exc.remedy}")
     if _Context.debug:
-        err_console.print_exception()
+        err_console.print("[muted]Raw traceback suppressed to protect sensitive data.[/muted]")
     raise typer.Exit(code=int(exc.exit_code))
 
 
 def _unexpected(exc: Exception) -> None:
-    """Print an unexpected error without dumping a traceback by default."""
-    err_console.print(f"[fail]Unexpected error:[/fail] {type(exc).__name__}: {exc}")
+    """Print redacted exception text; debug must not reintroduce raw secrets."""
+    err_console.print("[fail]Unexpected error:[/fail]", end=" ")
+    err_console.print(
+        f"{type(exc).__name__}: {redact_text(str(exc))}", markup=False, highlight=False
+    )
     if _Context.debug:
-        err_console.print_exception()
-    else:
-        err_console.print("[muted]Re-run with --debug for the full traceback.[/muted]")
+        err_console.print("[muted]Raw traceback suppressed to protect sensitive data.[/muted]")
     raise typer.Exit(code=int(ExitCode.FATAL))
 
 
@@ -140,9 +141,14 @@ def _make_gateway(config: ProvisionerConfig) -> OciGateway:
         )
         return FakeOciGateway(load_scenario(scenario_path))
 
+    # This build must never be reached during A+B, even if build_gateway is
+    # replaced. The constructor independently denies direct SDK callers.
+    deny_online()
+
     return build_gateway(
         profile=config.oci.profile,
         region=config.oci.region or None,
+        config_file=config.oci.config_file,
     )
 
 
@@ -318,6 +324,7 @@ def _interactive_init(config: ProvisionerConfig) -> ProvisionerConfig:
         gateway = build_gateway(
             profile=str(document["oci"]["profile"]),
             region=config.oci.region or None,
+            config_file=config.oci.config_file,
         )
     except ProvisionerError as exc:
         console.print(f"[warn]![/warn] Could not load that profile: {exc.message}")
@@ -573,12 +580,6 @@ def launch(  # noqa: PLR0917 - the primary command exposes the config surface
         _fail(exc)
         return
 
-    # A dry run creates nothing, so it needs neither the lock nor exclusivity.
-    if dry_run:
-        _run_preflight_diagnosis(config, gateway, skip_doctor=skip_doctor)
-        _dry_run(config, gateway)
-        return
-
     # Take the lock *before* diagnosing. Two reasons: a lock held by another
     # process gets its own exit code and its own explanation instead of being
     # flattened into a generic pre-flight failure, and there is no window in
@@ -588,6 +589,15 @@ def launch(  # noqa: PLR0917 - the primary command exposes the config surface
         lock.acquire()
     except ProvisionerError as exc:
         _fail(exc)
+        return
+
+    if dry_run:
+        try:
+            _run_preflight_diagnosis(config, gateway, skip_doctor=skip_doctor)
+            _dry_run(config, gateway)
+        finally:
+            lock.release()
+            shutdown_logging()
         return
 
     try:
@@ -661,6 +671,13 @@ def _dry_run(config: ProvisionerConfig, gateway: OciGateway) -> None:
     except ProvisionerError as exc:
         _fail(exc)
         return
+
+    if preflight.state.blocks_new_task or not preflight.availability_domains:
+        console.print(
+            "[warn]Recovery only: a pending or created task blocks a new request.[/warn]"
+        )
+        console.print("[muted]No LaunchInstance request was sent.[/muted]")
+        raise typer.Exit(code=int(ExitCode.PRECHECK_FAILED))
 
     duplicate_detail = (
         f"an instance named {config.instance.display_name!r} already exists "

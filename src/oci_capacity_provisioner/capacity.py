@@ -14,11 +14,13 @@ into a one-attempt round most of the time.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
-from oci_capacity_provisioner.errors import classify_exception
+from oci_capacity_provisioner.errors import ProvisionerError, classify_exception
 from oci_capacity_provisioner.models import CapacityObservation, CapacityStatus
 from oci_capacity_provisioner.oci_gateway import OciGateway
+from oci_capacity_provisioner.retry_policy import RunDeadline
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +56,8 @@ def survey_capacity(
     shape: str,
     ocpus: float,
     memory_gb: float,
+    deadline: RunDeadline | None = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> CapacitySurvey:
     """Ask the capacity report about each availability domain.
 
@@ -63,6 +67,15 @@ def survey_capacity(
     """
     observations: list[CapacityObservation] = []
     for domain in availability_domains:
+        if check_cancelled is not None:
+            check_cancelled()
+        if deadline is not None and deadline.expired():
+            return CapacitySurvey(
+                observations=observations, supported=False,
+                warning="Runtime budget exhausted during capacity survey.",
+            )
+        # A blocking SDK call may exceed the remaining budget; the gateway must
+        # also bound transport timeouts. No further AD call starts after expiry.
         try:
             observations.append(
                 gateway.get_capacity_report(
@@ -73,6 +86,8 @@ def survey_capacity(
                     memory_gb=memory_gb,
                 )
             )
+        except ProvisionerError:
+            raise  # authorization/shutdown/integrity gates must never be downgraded
         except Exception as exc:  # noqa: BLE001 - advisory signal; never fatal
             classified = classify_exception(exc)
             return CapacitySurvey(

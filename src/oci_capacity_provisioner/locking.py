@@ -29,7 +29,7 @@ from filelock import BaseFileLock, FileLock, Timeout
 
 from oci_capacity_provisioner.constants import APP_NAME, LOCK_FILENAME, default_state_dir
 from oci_capacity_provisioner.errors import LockHeldError
-from oci_capacity_provisioner.state import utc_now
+from oci_capacity_provisioner.state import _durable_mkdir, utc_now
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,7 +175,8 @@ class RunLock:
 
     def acquire(self) -> None:
         """Take the lock or raise :class:`LockHeldError` with an explanation."""
-        self.directory.mkdir(parents=True, exist_ok=True)
+        _durable_mkdir(self.directory)
+        self.directory.chmod(0o700)
         try:
             self._lock.acquire()
         except Timeout as exc:

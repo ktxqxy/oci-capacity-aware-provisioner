@@ -169,6 +169,7 @@ def test_pinned_windows_image_is_rejected(gateway: FakeOciGateway, monkeypatch):
 
 def test_pinned_image_takes_precedence_over_discovery(gateway: FakeOciGateway):
     pinned = "ocid1.image.oc1.iad.aaaaaaaapinnedimage"
+    gateway.scenario.image_id = pinned
     resolved = resolve_image(
         gateway,
         ImageSection(image_id=pinned),

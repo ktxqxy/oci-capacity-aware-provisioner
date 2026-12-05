@@ -2,9 +2,8 @@
 
 The fake is driven by a JSON *scenario* so a test can describe a run in data:
 "AD-1 and AD-2 are out of capacity, AD-3 succeeds, then the instance exists on
-the next run". It raises real ``oci.exceptions.ServiceError`` instances when the
-SDK is importable, so the classifier under test sees exactly what production
-sees; when it is not, it falls back to a structurally identical stand-in.
+the next run". It raises a structurally identical ``ServiceError`` stand-in
+without importing the SDK, so fake/mock preparation remains entirely offline.
 
 It performs no I/O beyond reading the scenario file and writing back the
 instances it "created", which is what lets a second CLI invocation observe the
@@ -14,12 +13,13 @@ first one's result.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from oci_capacity_provisioner.constants import A1_FLEX_SHAPE
+from oci_capacity_provisioner.identity_encoding import sha256_utf8
 from oci_capacity_provisioner.models import (
     AvailabilityDomain,
     CapacityObservation,
@@ -35,6 +35,7 @@ from oci_capacity_provisioner.models import (
     VnicInfo,
     VolumeUsage,
 )
+from oci_capacity_provisioner.oci_gateway import _as_float, _instance_provenance
 
 
 class FakeServiceError(Exception):
@@ -58,15 +59,9 @@ class FakeServiceError(Exception):
 def make_service_error(
     status: int, code: str, message: str, request_id: str = "fake-request-id-0001"
 ) -> Exception:
-    """Build a real ``ServiceError`` when the SDK is present, else the stand-in."""
+    """Build a pure fake error without importing or configuring the OCI SDK."""
     headers = {"opc-request-id": request_id}
-    try:
-        from oci.exceptions import ServiceError  # noqa: PLC0415 - optional at test time
-
-        error: Exception = ServiceError(status, code, headers, message)
-        return error
-    except ImportError:  # pragma: no cover - the SDK is a declared dependency
-        return FakeServiceError(status, code, headers, message)
+    return FakeServiceError(status, code, headers, message)
 
 
 def out_of_capacity_error() -> Exception:
@@ -102,6 +97,11 @@ class Scenario:
     vcn_id: str = "ocid1.vcn.oc1.iad.aaaaaaaaexamplevcn"
     image_id: str = "ocid1.image.oc1.iad.aaaaaaaaexampleimage"
     image_display_name: str = "Canonical-Ubuntu-24.04-aarch64-2025.01.20-0"
+    image_operating_system: str = "Canonical Ubuntu"
+    image_operating_system_version: str = "24.04"
+    image_lifecycle_state: str = "AVAILABLE"
+    # Explicit simulated catalog evidence, not inferred from the image name.
+    image_is_platform_image: bool | None = True
     availability_domains: list[str] = field(
         default_factory=lambda: [
             "Uocm:US-ASHBURN-AD-1",
@@ -158,39 +158,44 @@ class FakeOciGateway:
             self._instance_from_payload(item) for item in scenario.instances
         ]
         self.launch_calls: list[LaunchRequest] = []
+        self.compartment_calls: list[tuple[str, str, bool]] = []
 
     # -- persistence so a second CLI run sees the first run's instance ----
 
     def _persist(self) -> None:
         if not self.scenario.persist_path:
             return
-        self.scenario.instances = [
-            {
-                "id": inst.id,
-                "display_name": inst.display_name,
-                "lifecycle_state": inst.lifecycle_state,
-                "availability_domain": inst.availability_domain,
-                "shape": inst.shape,
-                "ocpus": inst.ocpus,
-                "memory_in_gbs": inst.memory_in_gbs,
-            }
-            for inst in self._instances
-        ]
+        self.scenario.instances = []
+        for inst in self._instances:
+            payload = {item.name: getattr(inst, item.name) for item in fields(inst)}
+            if inst.time_created is not None:
+                payload["time_created"] = inst.time_created.isoformat()
+            self.scenario.instances.append(payload)
         Path(self.scenario.persist_path).write_text(
             json.dumps(self.scenario.to_dict(), indent=2), encoding="utf-8"
         )
 
     @staticmethod
     def _instance_from_payload(payload: dict[str, Any]) -> InstanceInfo:
+        created_at = payload.get("time_created")
         return InstanceInfo(
             id=payload["id"],
             display_name=payload["display_name"],
             lifecycle_state=payload.get("lifecycle_state", "RUNNING"),
             availability_domain=payload.get("availability_domain", ""),
             shape=payload.get("shape", A1_FLEX_SHAPE),
-            ocpus=float(payload.get("ocpus", 0)),
-            memory_in_gbs=float(payload.get("memory_in_gbs", 0)),
-            time_created=datetime.now(UTC),
+            ocpus=_as_float(payload.get("ocpus")),
+            memory_in_gbs=_as_float(payload.get("memory_in_gbs")),
+            time_created=datetime.fromisoformat(created_at) if created_at is not None else None,
+            fault_domain=payload.get("fault_domain"),
+            **_instance_provenance(
+                compartment_id=payload.get("compartment_id"),
+                image_id=payload.get("image_id"),
+                subnet_id=payload.get("subnet_id"),
+                boot_volume_gb=payload.get("boot_volume_gb"),
+                assign_public_ip=payload.get("assign_public_ip"),
+                ssh_public_key_sha256=payload.get("ssh_public_key_sha256"),
+            ),
         )
 
     # -- OciGateway protocol ---------------------------------------------
@@ -219,7 +224,16 @@ class FakeOciGateway:
             for index, name in enumerate(self.scenario.availability_domains)
         ]
 
-    def list_compartments(self, tenancy_id: str) -> list[CompartmentInfo]:
+    def list_compartments(
+        self,
+        tenancy_id: str,
+        *,
+        access_level: str = "ANY",
+        compartment_id_in_subtree: bool = True,
+    ) -> list[CompartmentInfo]:
+        self.compartment_calls.append((tenancy_id, access_level, compartment_id_in_subtree))
+        if tenancy_id != self.tenancy_id:
+            raise make_service_error(404, "NotFound", "Tenancy not found.")
         return [
             CompartmentInfo(id=tenancy_id, name="example-tenancy (root)", lifecycle_state="ACTIVE"),
             CompartmentInfo(
@@ -260,23 +274,31 @@ class FakeOciGateway:
         operating_system_version: str,
         shape: str,
     ) -> list[ResolvedImage]:
-        return [
-            ResolvedImage(
-                id=self.scenario.image_id,
-                display_name=self.scenario.image_display_name,
-                operating_system=operating_system,
-                operating_system_version=operating_system_version,
-                time_created=datetime.now(UTC),
-            )
-        ]
+        if (
+            operating_system != self.scenario.image_operating_system
+            or operating_system_version != self.scenario.image_operating_system_version
+            or shape != A1_FLEX_SHAPE
+            or self.scenario.image_lifecycle_state != "AVAILABLE"
+        ):
+            return []
+        return [self.get_image(self.scenario.image_id)]
 
     def get_image(self, image_id: str) -> ResolvedImage:
+        if image_id != self.scenario.image_id:
+            raise make_service_error(404, "NotFound", "Image not found in simulated catalog.")
         return ResolvedImage(
             id=image_id,
             display_name=self.scenario.image_display_name,
-            operating_system="Canonical Ubuntu",
-            operating_system_version="24.04",
+            operating_system=self.scenario.image_operating_system,
+            operating_system_version=self.scenario.image_operating_system_version,
             time_created=datetime.now(UTC),
+            compartment_id=(
+                None
+                if self.scenario.image_is_platform_image is True
+                else self.scenario.compartment_id
+            ),
+            lifecycle_state=self.scenario.image_lifecycle_state,
+            is_platform_image=self.scenario.image_is_platform_image,
         )
 
     def image_supports_shape(self, image_id: str, shape: str) -> bool:
@@ -331,7 +353,7 @@ class FakeOciGateway:
             VolumeUsage(
                 id=item["id"],
                 display_name=item.get("display_name", ""),
-                size_in_gbs=float(item["size_in_gbs"]),
+                size_in_gbs=_as_float(item.get("size_in_gbs")),
                 lifecycle_state=item.get("lifecycle_state", "AVAILABLE"),
                 kind=item.get("kind", "boot"),
             )
@@ -373,6 +395,14 @@ class FakeOciGateway:
         attempt = self._next_attempt(request.availability_domain)
 
         if attempt.result == "success":
+            provenance = {
+                "compartment_id": request.compartment_id,
+                "image_id": request.image_id,
+                "subnet_id": request.subnet_id,
+                "boot_volume_gb": request.boot_volume_gb,
+                "assign_public_ip": request.assign_public_ip,
+                "ssh_public_key_sha256": sha256_utf8(request.ssh_authorized_keys),
+            }
             instance = InstanceInfo(
                 id=f"ocid1.instance.oc1.iad.aaaaaaaafake{len(self._instances):04d}",
                 display_name=request.display_name,
@@ -382,6 +412,7 @@ class FakeOciGateway:
                 ocpus=float(request.ocpus),
                 memory_in_gbs=float(request.memory_gb),
                 time_created=datetime.now(UTC),
+                **_instance_provenance(**provenance),
             )
             self._instances.append(instance)
             self._persist()
@@ -406,25 +437,23 @@ class FakeOciGateway:
     def wait_for_running(self, instance_id: str, *, timeout_seconds: int = 900) -> InstanceInfo:
         for index, instance in enumerate(self._instances):
             if instance.id == instance_id:
-                running = InstanceInfo(
-                    id=instance.id,
-                    display_name=instance.display_name,
-                    lifecycle_state="RUNNING",
-                    availability_domain=instance.availability_domain,
-                    shape=instance.shape,
-                    ocpus=instance.ocpus,
-                    memory_in_gbs=instance.memory_in_gbs,
-                    time_created=instance.time_created,
-                )
+                running = replace(instance, lifecycle_state="RUNNING")
                 self._instances[index] = running
                 self._persist()
                 return running
         raise make_service_error(404, "NotFound", "Instance not found.")
 
     def get_primary_vnic(self, compartment_id: str, instance_id: str) -> VnicInfo | None:
+        instance = self.get_instance(instance_id)
+        assign_public_ip = getattr(instance, "assign_public_ip", None)
+        subnet_id = getattr(instance, "subnet_id", None)
         return VnicInfo(
             id="ocid1.vnic.oc1.iad.aaaaaaaafakevnic",
             private_ip="10.0.0.42",
-            public_ip="203.0.113.42" if not self.scenario.subnet_prohibits_public_ip else None,
-            subnet_id=self.scenario.subnet_id,
+            public_ip=(
+                "203.0.113.42"
+                if assign_public_ip is True and not self.scenario.subnet_prohibits_public_ip
+                else None
+            ),
+            subnet_id=subnet_id,
         )

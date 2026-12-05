@@ -13,6 +13,7 @@ the handful of questions this tool actually asks, already normalised.
 
 from __future__ import annotations
 
+from dataclasses import fields, replace
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from oci_capacity_provisioner.constants import (
@@ -20,7 +21,8 @@ from oci_capacity_provisioner.constants import (
     RUNNING_WAIT_TIMEOUT_SECONDS,
     SSH_AUTHORIZED_KEYS_METADATA_KEY,
 )
-from oci_capacity_provisioner.errors import ConfigError, OciCallError
+from oci_capacity_provisioner.errors import ConfigError, OciCallError, PrecheckError
+from oci_capacity_provisioner.identity_encoding import sha256_utf8
 from oci_capacity_provisioner.models import (
     AvailabilityDomain,
     CapacityObservation,
@@ -66,7 +68,15 @@ class OciGateway(Protocol):
 
     def list_availability_domains(self, compartment_id: str) -> list[AvailabilityDomain]: ...
 
-    def list_compartments(self, tenancy_id: str) -> list[CompartmentInfo]: ...
+    def list_compartments(
+        self,
+        tenancy_id: str,
+        *,
+        access_level: str = "ANY",
+        compartment_id_in_subtree: bool = True,
+    ) -> list[CompartmentInfo]:
+        """Enumerate the tenancy subtree with explicit scope, including its root."""
+        ...
 
     def get_subnet(self, subnet_id: str) -> SubnetInfo: ...
 
@@ -133,11 +143,37 @@ class OciGateway(Protocol):
 # ---------------------------------------------------------------------------
 
 
-def _as_float(value: Any, default: float = 0.0) -> float:
+def deny_online() -> None:
+    """Unconditionally deny real OCI access throughout phase A+B.
+
+    The None annotation keeps future SDK plumbing type-checkable; it is not an
+    authorization switch. This body always raises. Phase C/D needs a separately
+    reviewed, config-bound authorization code change, never an environment flag.
+    """
+    raise PrecheckError(
+        "Phase A+B permits offline fake/mock preparation only; real OCI access is denied.",
+        remedy="Phase C/D requires separate authorization and a reviewed code change.",
+    )
+
+
+def _as_float(value: Any) -> float:
+    """Preserve unknown usage as non-finite, never as zero allowance consumed."""
+    if isinstance(value, bool):
+        return float("nan")
     try:
         return float(value)
-    except (TypeError, ValueError):
-        return default
+    except (TypeError, ValueError, OverflowError):
+        return float("nan")
+
+
+def _instance_provenance(**values: Any) -> dict[str, Any]:
+    """Project only fields supported by the shared model, without guessing.
+
+    Model evolution is owned separately. If it omits an identity field, strict
+    same-name reconciliation must continue to refuse that incomplete identity.
+    """
+    supported = {item.name for item in fields(InstanceInfo)}
+    return {name: value for name, value in values.items() if name in supported}
 
 
 class OciSdkGateway:
@@ -147,6 +183,15 @@ class OciSdkGateway:
     suite do not pay its (substantial) import cost.
     """
 
+    _oci: Any
+    _config: dict[str, Any]
+    _identity: Any
+    _compute: Any
+    _network: Any
+    _blockstorage: Any
+    _retry_strategy: Any
+    _launch_retry_strategy: Any
+
     def __init__(
         self,
         *,
@@ -155,20 +200,27 @@ class OciSdkGateway:
         config_file: Path | str | None = None,
         retry_strategy: Any | None = None,
     ) -> None:
+        deny_online()
+
         import oci  # noqa: PLC0415 - deliberate lazy import
 
         self._oci = oci
-        location = str(config_file) if config_file else oci.config.DEFAULT_LOCATION
+        if config_file is None or not str(config_file).strip():
+            raise ConfigError(
+                "An explicit dedicated OCI config_file is required.",
+                remedy="Select the separately approved dedicated OCI configuration file.",
+            )
+        location = str(config_file)
         try:
-            self._config: dict[str, Any] = oci.config.from_file(
+            self._config = oci.config.from_file(
                 file_location=location, profile_name=profile
             )
         except oci.exceptions.ConfigFileNotFound as exc:
             raise ConfigError(
                 f"OCI config file not found at {location}.",
                 remedy=(
-                    "Create ~/.oci/config with an API-key profile. See the "
-                    "'OCI API authentication' section of the README."
+                    "Configure the separately approved dedicated API-key profile; "
+                    "do not use or overwrite the default OCI configuration."
                 ),
             ) from exc
         except oci.exceptions.ProfileNotFound as exc:
@@ -239,14 +291,20 @@ class OciSdkGateway:
             for ad in response.data
         ]
 
-    def list_compartments(self, tenancy_id: str) -> list[CompartmentInfo]:
+    def list_compartments(
+        self,
+        tenancy_id: str,
+        *,
+        access_level: str = "ANY",
+        compartment_id_in_subtree: bool = True,
+    ) -> list[CompartmentInfo]:
+        """Paginate all requested compartments, without ACTIVE filtering, plus root."""
         pagination = self._oci.pagination
         compartments = pagination.list_call_get_all_results(
             self._identity.list_compartments,
             tenancy_id,
-            compartment_id_in_subtree=True,
-            access_level="ACCESSIBLE",
-            lifecycle_state="ACTIVE",
+            compartment_id_in_subtree=compartment_id_in_subtree,
+            access_level=access_level,
         ).data
         results = [
             CompartmentInfo(
@@ -373,6 +431,11 @@ class OciSdkGateway:
             operating_system=image.operating_system or "",
             operating_system_version=image.operating_system_version or "",
             time_created=getattr(image, "time_created", None),
+            compartment_id=getattr(image, "compartment_id", None),
+            lifecycle_state=getattr(image, "lifecycle_state", None),
+            # An SDK image name/owner is not authoritative platform-catalog
+            # evidence. Separate phase-C integration must establish this.
+            is_platform_image=None,
         )
 
     def list_images(
@@ -441,6 +504,9 @@ class OciSdkGateway:
     @staticmethod
     def _instance_from_sdk(instance: Any) -> InstanceInfo:
         shape_config = getattr(instance, "shape_config", None)
+        source = getattr(instance, "source_details", None)
+        metadata = getattr(instance, "metadata", None) or {}
+        ssh_keys = metadata.get(SSH_AUTHORIZED_KEYS_METADATA_KEY)
         return InstanceInfo(
             id=instance.id,
             display_name=instance.display_name or "",
@@ -451,6 +517,71 @@ class OciSdkGateway:
             memory_in_gbs=_as_float(getattr(shape_config, "memory_in_gbs", None)),
             time_created=getattr(instance, "time_created", None),
             fault_domain=getattr(instance, "fault_domain", None),
+            **_instance_provenance(
+                compartment_id=getattr(instance, "compartment_id", None),
+                image_id=(
+                    getattr(instance, "image_id", None) or getattr(source, "image_id", None)
+                ),
+                # Source details describe the requested boot source/size, not
+                # necessarily the current attached volume. Read that separately.
+                boot_volume_gb=None,
+                ssh_public_key_sha256=(
+                    sha256_utf8(ssh_keys)
+                    if isinstance(ssh_keys, str) and ssh_keys
+                    else None
+                ),
+            ),
+        )
+
+    def _instance_with_identity(self, instance: Any) -> InstanceInfo:
+        """Add attached boot/VNIC facts, never values copied from a request.
+
+        Inventory and exact-instance lookups use the same projection so comparing
+        their results cannot mistake enrichment for a changed resource. Network
+        reads are needed only if the shared model supports these identity fields.
+        """
+        projected = self._instance_from_sdk(instance)
+        compartment_id = getattr(instance, "compartment_id", None)
+        availability_domain = getattr(instance, "availability_domain", None)
+        if (
+            _instance_provenance(boot_volume_gb=None)
+            and compartment_id
+            and availability_domain
+        ):
+            attachments = self._oci.pagination.list_call_get_all_results(
+                self._compute.list_boot_volume_attachments,
+                availability_domain=availability_domain,
+                compartment_id=compartment_id,
+                instance_id=instance.id,
+            ).data
+            attached = [item for item in attachments if item.lifecycle_state == "ATTACHED"]
+            if len(attached) > 1:
+                raise OciCallError("Instance has ambiguous attached boot-volume identity.")
+            if attached and getattr(attached[0], "boot_volume_id", None):
+                boot = self._blockstorage.get_boot_volume(attached[0].boot_volume_id).data
+                boot_image_id = getattr(boot, "image_id", None)
+                instance_image_id = getattr(projected, "image_id", None)
+                if boot_image_id and instance_image_id and boot_image_id != instance_image_id:
+                    raise OciCallError("Instance and boot-volume image identities disagree.")
+                projected = replace(
+                    projected,
+                    **_instance_provenance(
+                        boot_volume_gb=_as_float(getattr(boot, "size_in_gbs", None)),
+                        image_id=boot_image_id or instance_image_id,
+                    ),
+                )
+        network_fields = _instance_provenance(subnet_id=None, assign_public_ip=None)
+        if not network_fields or not compartment_id:
+            return projected
+        vnic = self.get_primary_vnic(compartment_id, instance.id)
+        if vnic is None:
+            return projected
+        return replace(
+            projected,
+            **_instance_provenance(
+                subnet_id=vnic.subnet_id,
+                assign_public_ip=bool(vnic.public_ip),
+            ),
         )
 
     def list_instances(
@@ -462,10 +593,10 @@ class OciSdkGateway:
         instances = self._oci.pagination.list_call_get_all_results(
             self._compute.list_instances, compartment_id, **kwargs
         ).data
-        return [self._instance_from_sdk(instance) for instance in instances]
+        return [self._instance_with_identity(instance) for instance in instances]
 
     def get_instance(self, instance_id: str) -> InstanceInfo:
-        return self._instance_from_sdk(self._compute.get_instance(instance_id).data)
+        return self._instance_with_identity(self._compute.get_instance(instance_id).data)
 
     # -- storage ----------------------------------------------------------
 
@@ -489,7 +620,7 @@ class OciSdkGateway:
                 VolumeUsage(
                     id=vol.id,
                     display_name=vol.display_name or "",
-                    size_in_gbs=_as_float(vol.size_in_gbs),
+                    size_in_gbs=_as_float(getattr(vol, "size_in_gbs", None)),
                     lifecycle_state=vol.lifecycle_state,
                     kind="boot",
                 )
@@ -502,7 +633,7 @@ class OciSdkGateway:
             VolumeUsage(
                 id=vol.id,
                 display_name=vol.display_name or "",
-                size_in_gbs=_as_float(vol.size_in_gbs),
+                size_in_gbs=_as_float(getattr(vol, "size_in_gbs", None)),
                 lifecycle_state=vol.lifecycle_state,
                 kind="block",
             )
@@ -611,7 +742,7 @@ class OciSdkGateway:
             max_interval_seconds=RUNNING_WAIT_POLL_SECONDS,
             max_wait_seconds=timeout_seconds,
         )
-        return self._instance_from_sdk(waited.data)
+        return self._instance_with_identity(waited.data)
 
     def get_primary_vnic(self, compartment_id: str, instance_id: str) -> VnicInfo | None:
         attachments = self._oci.pagination.list_call_get_all_results(

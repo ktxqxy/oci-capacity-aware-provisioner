@@ -286,6 +286,8 @@ def render_config_toml(config: ProvisionerConfig) -> str:
         "",
         "[oci]",
         f"profile = {_toml_value(config.oci.profile)}",
+        f"expected_tenancy_id = {_toml_value(config.oci.expected_tenancy_id)}",
+        f"config_file = {_toml_value(config.oci.config_file)}",
         f"region = {_toml_value(config.oci.region)}",
         f"compartment_id = {_toml_value(config.oci.compartment_id)}",
         f"subnet_id = {_toml_value(config.oci.subnet_id)}",

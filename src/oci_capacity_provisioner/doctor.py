@@ -16,8 +16,7 @@ import sys
 from dataclasses import dataclass
 
 from oci_capacity_provisioner.constants import A1_FLEX_SHAPE, default_state_dir
-from oci_capacity_provisioner.errors import classify_exception, describe_category
-from oci_capacity_provisioner.image_resolver import is_windows, looks_aarch64, resolve_image
+from oci_capacity_provisioner.errors import PrecheckError, classify_exception, describe_category
 from oci_capacity_provisioner.locking import RunLock, lock_looks_stale
 from oci_capacity_provisioner.models import (
     CheckResult,
@@ -26,10 +25,16 @@ from oci_capacity_provisioner.models import (
     ResolvedImage,
 )
 from oci_capacity_provisioner.oci_gateway import OciGateway
-from oci_capacity_provisioner.policies import DEFAULT_POLICY, evaluate_guardrails
 from oci_capacity_provisioner.redaction import mask_ocid
 from oci_capacity_provisioner.state import StateStore, request_fingerprint
-from oci_capacity_provisioner.usage import find_duplicates, measure_usage
+from oci_capacity_provisioner.task_guardrails import (
+    enforce_task_identity,
+    enforce_task_image,
+    resolve_region_domains,
+    validate_same_name_instances,
+    validate_usage_snapshot,
+)
+from oci_capacity_provisioner.usage import measure_usage
 from oci_capacity_provisioner.validators import validate_static
 
 MINIMUM_PYTHON = (3, 12)
@@ -68,6 +73,8 @@ class DoctorReport:
     results: list[CheckResult]
     resolved_image: ResolvedImage | None = None
     availability_domains: list[str] | None = None
+    # Keep launch rotation separate from the full regional storage scope.
+    region_availability_domains: list[str] | None = None
 
     @property
     def failures(self) -> list[CheckResult]:
@@ -123,8 +130,19 @@ def check_runtime() -> list[CheckResult]:
 
 
 def check_identity(gateway: OciGateway, config: ProvisionerConfig) -> list[CheckResult]:
-    """Authentication, region, and tenancy reachability."""
+    """Use the same fail-closed task identity checks as every launch guard."""
     results: list[CheckResult] = []
+    try:
+        identity = enforce_task_identity(gateway, config)
+    except PrecheckError as exc:
+        results.append(_fail("oci.task_identity", exc.message, exc.remedy))
+        if "home region" in exc.message:
+            results.append(_fail("oci.home_region", exc.message, exc.remedy))
+        return results
+
+    results.append(
+        _ok("oci.task_identity", f"approved tenancy {identity['actual_tenancy_id']}")
+    )
     try:
         tenancy_name = gateway.get_tenancy_name()
     except Exception as exc:  # noqa: BLE001 - reported as a check failure
@@ -136,7 +154,7 @@ def check_identity(gateway: OciGateway, config: ProvisionerConfig) -> list[Check
                 remedy=(
                     f"{remedy} Verify the API key is uploaded in the OCI Console under "
                     "Identity > Users > your user > API Keys, and that the fingerprint "
-                    "in ~/.oci/config matches."
+                    "in the explicitly configured dedicated OCI file matches."
                 ),
             )
         )
@@ -145,64 +163,32 @@ def check_identity(gateway: OciGateway, config: ProvisionerConfig) -> list[Check
     results.append(_ok("oci.authentication", f"signed in to tenancy {tenancy_name!r}"))
     results.append(_ok("oci.region", gateway.region or "(unset)"))
 
-    try:
-        home_region = gateway.get_home_region()
-    except Exception as exc:  # noqa: BLE001 - non-fatal diagnostic
-        detail, _ = _describe_failure(exc)
-        results.append(_warn("oci.home_region", f"Could not determine home region: {detail}"))
-    else:
-        if home_region and home_region != gateway.region:
-            results.append(
-                _ok(
-                    "oci.home_region",
-                    f"{home_region} (working region {gateway.region} is a subscribed region)",
-                )
-            )
-        elif home_region:
-            results.append(_ok("oci.home_region", f"{home_region} (also the working region)"))
-        else:
-            results.append(_warn("oci.home_region", "No home region reported."))
-
-    try:
-        compartments = gateway.list_compartments(gateway.tenancy_id)
-    except Exception as exc:  # noqa: BLE001 - reported as a check failure
-        detail, remedy = _describe_failure(exc)
-        results.append(_warn("oci.compartments", f"Could not list compartments: {detail}", remedy))
-    else:
-        target = config.oci.compartment_id
-        match = next((c for c in compartments if c.id == target), None)
-        if match is not None:
-            results.append(_ok("oci.compartment", f"{match.name} ({mask_ocid(match.id)})"))
-        else:
-            results.append(
-                _warn(
-                    "oci.compartment",
-                    f"Compartment {mask_ocid(target)} was not in the accessible list "
-                    f"({len(compartments)} visible).",
-                    remedy=(
-                        "It may still be usable if your policy grants direct access. "
-                        "If launches fail with NotAuthorizedOrNotFound, this is why."
-                    ),
-                )
-            )
+    results.append(_ok("oci.home_region", "verified home region equals the working region"))
+    results.append(
+        _ok(
+            "oci.compartment",
+            f"selected target ({identity['compartment_id']}); membership checked by full inventory",
+        )
+    )
     return results
 
 
 def check_availability_domains(
-    gateway: OciGateway, config: ProvisionerConfig
+    gateway: OciGateway,
+    config: ProvisionerConfig,
+    *,
+    region_domains: list[str] | None = None,
 ) -> tuple[list[CheckResult], list[str]]:
     """Resolve and validate the availability domains to rotate through."""
     results: list[CheckResult] = []
     try:
-        discovered = gateway.list_availability_domains(config.oci.compartment_id)
-    except Exception as exc:  # noqa: BLE001 - reported as a check failure
-        detail, remedy = _describe_failure(exc)
+        names = resolve_region_domains(gateway) if region_domains is None else region_domains
+    except PrecheckError as exc:
         results.append(
-            _fail("oci.availability_domains", f"Could not list domains: {detail}", remedy)
+            _fail("oci.availability_domains", exc.message, exc.remedy)
         )
         return results, []
 
-    names = [ad.name for ad in discovered]
     if not names:
         results.append(
             _fail(
@@ -346,82 +332,95 @@ def check_shape(
 def check_image(
     gateway: OciGateway, config: ProvisionerConfig
 ) -> tuple[list[CheckResult], ResolvedImage | None]:
-    """Resolve (or verify) the boot image and sanity-check its architecture."""
-    try:
-        image = resolve_image(
-            gateway,
-            config.image,
-            compartment_id=config.oci.compartment_id,
-            shape=config.instance.shape,
-        )
-    except Exception as exc:  # noqa: BLE001 - reported as a check failure
-        message = getattr(exc, "message", None) or str(exc)
-        remedy = getattr(exc, "remedy", None)
-        return [_fail("image.resolution", message, remedy)], None
+    """Use the shared official standard Ubuntu task image guard.
 
-    results = [_ok("image.resolution", f"{image.display_name} ({mask_ocid(image.id)})")]
-    if is_windows(image):  # pragma: no cover - resolver already rejects these
-        results.append(_fail("image.os", "Resolved image is a Windows image."))
-    elif not looks_aarch64(image):
-        results.append(
-            _warn(
-                "image.architecture",
-                f"{image.display_name!r} does not advertise aarch64 in its name.",
-                remedy=(
-                    "The Compute API confirmed shape compatibility, so this is probably "
-                    "fine, but double-check it is an Arm image."
-                ),
-            )
-        )
-    else:
-        results.append(_ok("image.architecture", "aarch64"))
+    A discovered ID is a candidate for durable pinning, not authorization to
+    rediscover a different image during a later launch attempt.
+    """
+    try:
+        image = enforce_task_image(gateway, config)
+    except PrecheckError as exc:
+        return [_fail("image.resolution", exc.message, exc.remedy)], None
+
+    results = [
+        _ok("image.resolution", f"fixed candidate {mask_ocid(image.id)}"),
+        _ok("image.architecture", "standard Ubuntu 24.04 ARM64; A1 compatibility verified"),
+        _ok("image.provenance", "official platform provenance verified by gateway evidence"),
+        _warn(
+            "image.future_validation",
+            "This regional API observation does not attest future image availability or approval.",
+            remedy=(
+                "Bind this fixed OCID to the authorized durable request and re-read it before "
+                "creation. Never infer official provenance from naming or silently select latest."
+            ),
+        ),
+    ]
     return results, image
 
 
 def check_allowance(
     gateway: OciGateway, config: ProvisionerConfig, domains: list[str]
 ) -> list[CheckResult]:
-    """Measure current usage and project the requested instance against the policy."""
-    snapshot = measure_usage(
-        gateway, compartment_id=config.oci.compartment_id, availability_domains=domains
-    )
-    results: list[CheckResult] = []
-
-    if not snapshot.measured:
-        results.append(
+    """Measure all region ADs, not merely the configured launch rotation."""
+    try:
+        enforce_task_identity(gateway, config)
+        region_domains = resolve_region_domains(gateway)
+    except PrecheckError as exc:
+        return [_fail("allowance.measurement", exc.message, exc.remedy)]
+    try:
+        snapshot = measure_usage(
+            gateway,
+            compartment_id=config.oci.compartment_id,
+            availability_domains=region_domains,
+            require_full_scope=True,
+        )
+    except Exception:  # noqa: BLE001 - malformed gateway inventories are not a green check
+        return [
             _fail(
                 "allowance.measurement",
-                f"Current usage could not be measured: {snapshot.usage.unmeasured_reason}.",
-                remedy=(
-                    "The provisioner refuses to launch when it cannot confirm the request "
-                    "stays inside the free allowance. Grant read access to instances and "
-                    "volumes in this compartment."
-                ),
+                "Could not complete the full tenancy resource inventory.",
+                remedy="Resolve inventory/permission failures before any creation attempt.",
+            )
+        ]
+    results: list[CheckResult] = []
+    if set(domains) != set(region_domains):
+        results.append(
+            _ok(
+                "allowance.availability_domains",
+                f"using all {len(region_domains)} region ADs, not the launch subset",
+            )
+        )
+    try:
+        decision = validate_usage_snapshot(snapshot, config)
+    except PrecheckError as exc:
+        results.append(_fail("allowance.measurement", exc.message, exc.remedy))
+        results.append(
+            _fail(
+                "allowance.scope",
+                snapshot.incomplete_reason or "Full measurement scope could not be verified.",
+                remedy="Grant full subtree enumeration and instance/volume read access everywhere.",
             )
         )
         return results
 
     usage = snapshot.usage
-    if snapshot.complete:
-        results.append(
-            _ok(
-                "allowance.scope",
-                f"{len(snapshot.compartment_ids)} compartment(s) measured across the tenancy",
-            )
+    results.append(
+        _ok(
+            "allowance.scope",
+            f"root + {len(snapshot.compartment_ids) - 1} child compartment(s), "
+            f"{len(region_domains)} region AD(s) measured using ANY subtree enumeration",
         )
-    else:
-        results.append(
-            _warn(
-                "allowance.scope",
-                f"The tenancy-wide sweep was incomplete: {snapshot.incomplete_reason}.",
-                remedy=(
-                    "The Always Free allowance is tenancy-wide, so the totals below may "
-                    "undercount. Grant this user 'inspect compartments in tenancy' and "
-                    "read access to instance-family and volume-family, or check the "
-                    "unlisted compartments yourself before launching."
-                ),
-            )
+    )
+    results.append(
+        _warn(
+            "allowance.inventory_assurance",
+            "API enumeration is not atomic and does not prove absence of IAM-hidden resources.",
+            remedy=(
+                "Before authorized online creation, independently confirm tenancy-wide IAM "
+                "resource visibility/inventory and exclude concurrent cloud resource writers."
+            ),
         )
+    )
     results.append(
         _ok(
             "allowance.a1_ocpus",
@@ -436,56 +435,42 @@ def check_allowance(
         )
     )
 
-    duplicates = find_duplicates(snapshot.instances, config.instance.display_name)
-    if duplicates:
-        existing = duplicates[0]
-        results.append(
-            _warn(
-                "duplicate.instance",
-                f"An instance named {existing.display_name!r} already exists "
-                f"({existing.lifecycle_state}, {existing.availability_domain}).",
-                remedy=(
-                    "`launch` will treat this as a no-op and exit successfully rather "
-                    "than create a second instance."
-                ),
+    try:
+        existing = validate_same_name_instances(snapshot.instances, config)
+    except PrecheckError as exc:
+        results.append(_fail("duplicate.instance", exc.message, exc.remedy))
+    else:
+        if existing is not None:
+            results.append(
+                _fail(
+                    "duplicate.instance",
+                    "A same-named instance matches CPU/RAM/shape, but ownership is unverified.",
+                    remedy=(
+                        "Stop creation and reconcile durable instance/request identity. "
+                        "Display name and specification alone are not a successful no-op."
+                    ),
+                )
             )
-        )
-        # The allowance projection is meaningless here, and reporting it as a
-        # failure would be actively wrong: the existing instance consumes the
-        # allowance precisely *because* a previous run succeeded, and `launch`
-        # is not going to create anything. Failing would leave a user unable to
-        # run `doctor` cleanly after their instance is up.
-        results.append(
-            _skip(
-                "allowance.projection",
-                "not evaluated: an instance with this name already exists, so no "
-                "launch request would be sent",
-            )
-        )
-        return results
+        else:
+            results.append(_ok("duplicate.instance", "no live same-named instance"))
 
-    results.append(
-        _ok("duplicate.instance", f"no live instance named {config.instance.display_name!r}")
-    )
-
-    decision = evaluate_guardrails(
-        requested_shape=config.instance.shape,
-        requested_ocpus=config.instance.ocpus,
-        requested_memory_gb=config.instance.memory_gb,
-        requested_boot_volume_gb=config.instance.boot_volume_gb,
-        usage=usage,
-        policy=DEFAULT_POLICY,
-    )
+    # Always evaluate the additional launch projection. A display name is not
+    # authority to assume that no new request would be sent or to skip limits.
     if decision.allowed:
-        results.append(_ok("allowance.projection", " | ".join(decision.summary_lines())))
+        results.append(
+            _ok(
+                "allowance.projection",
+                "additional launch: " + " | ".join(decision.summary_lines()),
+            )
+        )
     else:
         results.extend(
             _fail(
                 "allowance.projection",
                 violation,
                 remedy=(
-                    "Terminate unused A1 instances or volumes, or lower ocpus / "
-                    "memory_gb / boot_volume_gb in config.toml."
+                    "Resolve existing resource usage; do not relax the fixed free constraints "
+                    "or the approved 2/12/50 task specification."
                 ),
             )
             for violation in decision.violations
@@ -573,11 +558,19 @@ def run_doctor(config: ProvisionerConfig, gateway: OciGateway | None) -> DoctorR
 
     # Everything below needs a working credential; bail out early rather than
     # emit a cascade of identical authentication failures.
-    if any(r.name == "oci.authentication" and r.status is CheckStatus.FAIL for r in report.results):
-        report.add(_skip("oci.online", "remaining online checks skipped: authentication failed"))
+    if any(r.name.startswith("oci.") and r.status is CheckStatus.FAIL for r in report.results):
+        report.add(
+            _skip("oci.online", "remaining online checks skipped: task identity/auth failed")
+        )
         return report
 
-    ad_results, domains = check_availability_domains(gateway, config)
+    try:
+        region_domains = resolve_region_domains(gateway)
+    except PrecheckError as exc:
+        report.add(_fail("oci.availability_domains", exc.message, exc.remedy))
+        return report
+    report.region_availability_domains = region_domains
+    ad_results, domains = check_availability_domains(gateway, config, region_domains=region_domains)
     report.extend(ad_results)
     report.availability_domains = domains
 
@@ -588,6 +581,6 @@ def run_doctor(config: ProvisionerConfig, gateway: OciGateway | None) -> DoctorR
     report.extend(image_results)
     report.resolved_image = image
 
-    report.extend(check_allowance(gateway, config, domains))
+    report.extend(check_allowance(gateway, config, region_domains))
     report.extend(check_local_runtime_state(config, image.id if image else None))
     return report

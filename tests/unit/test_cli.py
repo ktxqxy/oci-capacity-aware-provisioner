@@ -8,13 +8,14 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from oci_capacity_provisioner import __version__
+from oci_capacity_provisioner import __version__, cli
 from oci_capacity_provisioner.cli import app
 from oci_capacity_provisioner.config import build_config, write_config
 from oci_capacity_provisioner.constants import ENV_FAKE_SCENARIO, ExitCode
-from oci_capacity_provisioner.testing import Scenario
+from oci_capacity_provisioner.models import LaunchRequest
+from oci_capacity_provisioner.testing import FakeOciGateway, Scenario
 from oci_capacity_provisioner.testing.fake_gateway import ScenarioAttempt
-from tests.conftest import AD1, AD2, AD3, EXAMPLE_COMPARTMENT, EXAMPLE_SUBNET
+from tests.conftest import AD1, AD2, AD3, EXAMPLE_COMPARTMENT, EXAMPLE_SUBNET, EXAMPLE_TENANCY
 
 runner = CliRunner()
 
@@ -30,6 +31,7 @@ def config_file(tmp_path: Path, config_document: dict) -> Path:
 def scenario_file(tmp_path: Path, monkeypatch) -> Path:
     path = tmp_path / "scenario.json"
     scenario = Scenario(
+        tenancy_id=EXAMPLE_TENANCY,
         compartment_id=EXAMPLE_COMPARTMENT,
         subnet_id=EXAMPLE_SUBNET,
         availability_domains=[AD1, AD2, AD3],
@@ -176,19 +178,34 @@ def test_launch_once_succeeds_on_the_third_domain(config_file: Path, scenario_fi
     assert "ssh ubuntu@203.0.113.42" in result.output
 
 
-def test_second_run_detects_the_existing_instance(config_file: Path, scenario_file: Path):
-    """Re-running must be a safe no-op, including through the doctor gate.
+def test_second_run_detects_the_existing_instance(
+    config_file: Path, scenario_file: Path, monkeypatch
+):
+    """Doctor denies a duplicate; a matching name is not a successful no-op."""
+    launch_requests: list[LaunchRequest] = []
+    original_launch = FakeOciGateway.launch_instance
 
-    The instance created by the first run consumes the whole allowance, so a
-    naive projection would refuse the second run. It must not: no launch
-    request is going to be sent.
-    """
+    def record_launch(self, request):
+        launch_requests.append(request)
+        return original_launch(self, request)
+
+    monkeypatch.setattr(FakeOciGateway, "launch_instance", record_launch)
     assert invoke("launch", "--config", str(config_file), "--once").exit_code == 0
+    scenario_before = scenario_file.read_text(encoding="utf-8")
+    instances_before = json.loads(scenario_before)["instances"]
+    assert len(instances_before) == 1
+    launch_count_before = len(launch_requests)
+    assert launch_count_before == 3
+
     result = invoke("launch", "--config", str(config_file), "--once")
-    assert result.exit_code == 0
-    assert "already exists" in result.output
-    # Exactly one instance exists; nothing was created the second time.
-    assert len(json.loads(scenario_file.read_text())["instances"]) == 1
+    assert result.exit_code == int(ExitCode.PRECHECK_FAILED)
+    assert "Refusing to launch" in result.output
+    assert "duplicate.instance" in result.output
+    assert "Instance ready" not in result.output
+    assert len(launch_requests) == launch_count_before
+    scenario_after = scenario_file.read_text(encoding="utf-8")
+    assert scenario_after == scenario_before
+    assert json.loads(scenario_after)["instances"] == instances_before
 
 
 def test_launch_returns_capacity_exhausted_when_nothing_is_free(
@@ -339,6 +356,81 @@ def test_debug_flag_is_accepted(tmp_path: Path):
 def test_simulation_mode_announces_itself(config_file: Path, scenario_file: Path):
     result = invoke("status", "--config", str(config_file))
     assert "Simulation mode" in result.output
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("validate-config", "--online"),
+        ("doctor",),
+        ("status",),
+        ("launch", "--dry-run"),
+        ("launch", "--once"),
+        ("launch", "--once", "--skip-doctor", "--no-capacity-report"),
+    ],
+)
+def test_real_cli_paths_are_denied_before_gateway_build(arguments, config_file: Path, monkeypatch):
+    from unittest.mock import Mock
+
+    builder = Mock(side_effect=AssertionError("real gateway build must not be reached"))
+    monkeypatch.setattr(cli, "build_gateway", builder)
+    monkeypatch.setattr(cli, "_configure_logs", lambda _config: None)
+    result = invoke(*arguments, "--config", str(config_file))
+    assert result.exit_code == int(ExitCode.PRECHECK_FAILED), result.output
+    assert "Phase A+B" in result.output
+    assert "Traceback" not in result.output
+    builder.assert_not_called()
+
+
+def test_invalid_fake_scenario_never_falls_back_to_real_gateway(config, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    builder = Mock(side_effect=AssertionError("real gateway must never be a fallback"))
+    monkeypatch.setattr(cli, "build_gateway", builder)
+    monkeypatch.setenv(ENV_FAKE_SCENARIO, str(tmp_path / "missing-scenario.json"))
+    with pytest.raises(FileNotFoundError):
+        cli._make_gateway(config)
+    builder.assert_not_called()
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_unexpected_exception_text_is_redacted(
+    debug, config_file: Path, scenario_file: Path, monkeypatch
+):
+    secret = (
+        f"resource {EXAMPLE_COMPARTMENT} "
+        "https://hooks.example.invalid/exception-secret "
+        "-----BEGIN PRIVATE KEY-----\nsynthetic-private-material\n-----END PRIVATE KEY-----"
+    )
+
+    def broken_list(self, compartment_id, *, display_name=None):
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(FakeOciGateway, "list_instances", broken_list)
+    arguments = ("--debug",) if debug else ()
+    result = invoke(*arguments, "status", "--config", str(config_file))
+    assert result.exit_code == int(ExitCode.FATAL)
+    assert "Unexpected error" in result.output
+    assert "RuntimeError" in result.output
+    assert EXAMPLE_COMPARTMENT not in result.output
+    assert "exception-secret" not in result.output
+    assert "synthetic-private-material" not in result.output
+    assert "BEGIN PRIVATE KEY" not in result.output
+    assert "[REDACTED]" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_unknown_launch_debug_does_not_print_sensitive_exception_chain(
+    config_file: Path, scenario_file: Path, monkeypatch,
+):
+    def uncertain_launch(self, request):
+        raise TimeoutError("token=synthetic-launch-secret private-key-body")
+    monkeypatch.setattr(FakeOciGateway, "launch_instance", uncertain_launch)
+    result = invoke("--debug", "launch", "--config", str(config_file), "--once", "--skip-doctor")
+    assert result.exit_code != 0
+    assert "synthetic-launch-secret" not in result.output
+    assert "private-key-body" not in result.output
+    assert "Traceback" not in result.output
 
 
 def test_version_output_is_machine_readable():

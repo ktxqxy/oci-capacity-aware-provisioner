@@ -243,7 +243,7 @@ def scenario_with_instance_in(compartment_id: str, tenancy_id: str) -> Scenario:
     )
 
 
-def test_usage_sweeps_every_visible_compartment():
+def test_usage_sweeps_every_enumerated_compartment():
     """An A1 instance in another compartment still consumes the allowance.
 
     Measuring only the configured compartment would report zero usage and let a
@@ -253,8 +253,9 @@ def test_usage_sweeps_every_visible_compartment():
     other = "ocid1.compartment.oc1..aaaaaaaaexamplecompartment"
     gateway = FakeOciGateway(scenario_with_instance_in(other, tenancy))
 
-    # Point the tool at a DIFFERENT compartment from the one holding the instance.
-    empty = "ocid1.compartment.oc1..aaaaaaaaexampleempty"
+    # Select the empty root while the instance is in the enumerated child.
+    # A child missing from enumeration must not be silently appended as trusted.
+    empty = tenancy
     snapshot = measure_usage(gateway, compartment_id=empty, availability_domains=[AD1])
 
     assert snapshot.measured
@@ -279,14 +280,14 @@ def test_scope_is_reported_incomplete_when_compartments_cannot_be_listed():
     """A restricted user must be told the totals may undercount, not misled."""
     gateway = FakeOciGateway(Scenario(compartment_id=EXAMPLE_COMPARTMENT))
 
-    def boom(_tenancy_id):
+    def boom(_tenancy_id, **_kwargs):
         raise RuntimeError("NotAuthorizedOrNotFound")
 
     gateway.list_compartments = boom  # type: ignore[method-assign]
     snapshot = measure_usage(
         gateway, compartment_id=EXAMPLE_COMPARTMENT, availability_domains=[AD1]
     )
-    assert snapshot.measured, "a restricted user must still be able to run the tool"
+    assert not snapshot.measured, "a restricted sweep cannot authorize a tenancy-wide projection"
     assert not snapshot.complete
     assert snapshot.incomplete_reason is not None
     assert "not counted" in snapshot.incomplete_reason
@@ -312,7 +313,7 @@ def test_failure_in_the_configured_compartment_still_fails_closed():
     assert "list instances" in snapshot.usage.unmeasured_reason
 
 
-def test_failure_in_another_compartment_degrades_rather_than_blocking():
+def test_failure_in_another_compartment_fails_closed():
     gateway = FakeOciGateway(Scenario(compartment_id=EXAMPLE_COMPARTMENT))
     original = gateway.list_instances
 
@@ -325,7 +326,7 @@ def test_failure_in_another_compartment_degrades_rather_than_blocking():
     snapshot = measure_usage(
         gateway, compartment_id=EXAMPLE_COMPARTMENT, availability_domains=[AD1]
     )
-    assert snapshot.measured
+    assert not snapshot.measured
     assert not snapshot.complete
     assert snapshot.incomplete_reason is not None
     assert "instances in" in snapshot.incomplete_reason

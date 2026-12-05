@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 import socket
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, Final
 
@@ -70,6 +70,25 @@ class OciCallError(ProvisionerError):
     """An OCI API call failed in a way the caller must handle explicitly."""
 
 
+class RequestOutcomeUnknown(ProvisionerError):
+    """A launch may have been accepted; its durable journal must not be retried."""
+
+    def __init__(
+        self, message: str = "Launch outcome is UNKNOWN; pending journal retained."
+    ) -> None:
+        super().__init__(
+            message,
+            remedy=(
+                "Stop automatic launches. Obtain authorized, authoritative confirmation "
+                "of the original request before changing its AD, configuration or token."
+            ),
+        )
+
+
+class StateIntegrityError(PrecheckError):
+    """State is missing, incompatible or corrupt; never reset it to bypass a gate."""
+
+
 # ---------------------------------------------------------------------------
 # Classification
 # ---------------------------------------------------------------------------
@@ -115,7 +134,7 @@ class ErrorCategory(StrEnum):
     """Local OCI SDK configuration or private key problem."""
 
     RETRY_TOKEN_INVALID = "RETRY_TOKEN_INVALID"  # noqa: S105 - an error category
-    """The idempotency token was rejected. Mint a new one, then reconcile."""
+    """An earlier request may exist. Reconcile; never rotate an unresolved token."""
 
     UNKNOWN = "UNKNOWN"
     """Unrecognised. Treated as fatal on purpose."""
@@ -169,11 +188,13 @@ class ClassifiedError:
             ErrorCategory.TIMEOUT,
             ErrorCategory.TRANSIENT,
             ErrorCategory.RETRY_TOKEN_INVALID,
+            ErrorCategory.UNKNOWN,
+            ErrorCategory.AUTH,
         }
 
     @property
     def needs_token_rotation(self) -> bool:
-        """True when the current idempotency token must be abandoned."""
+        """Service token is invalid; NOT permission to rotate an unresolved launch."""
         return self.category is ErrorCategory.RETRY_TOKEN_INVALID
 
     def as_log_fields(self) -> dict[str, Any]:
@@ -356,8 +377,13 @@ def _classify_service_error(status: int | None, code: str | None, message: str) 
     # Status is corroboration, not the signal: Oracle does not document which
     # status accompanies "Out of host capacity", so an unexpected but plausible
     # one still counts. A 4xx that is not 400/429 does not.
-    plausible_capacity_status = status is None or status in {400, 429} or 500 <= status < 600
-    if capacity_worded and code not in _NEVER_CAPACITY_CODES and plausible_capacity_status:
+    plausible_capacity_status = status in {400, 500, 503}
+    if (
+        capacity_worded
+        and code in {"InternalError", "OutOfHostCapacity", "InsufficientCapacity"}
+        and code not in _NEVER_CAPACITY_CODES
+        and plausible_capacity_status
+    ):
         return ErrorCategory.CAPACITY
 
     if code in _THROTTLE_CODES or status == 429:
@@ -397,7 +423,9 @@ def classify_exception(exc: BaseException) -> ClassifiedError:
     status, code, message, request_id = _extract_service_error(exc)
     exception_type = type(exc).__name__
 
-    if names & _CONFIG_EXCEPTION_NAMES:
+    if isinstance(exc, RequestOutcomeUnknown):
+        category = ErrorCategory.UNKNOWN
+    elif names & _CONFIG_EXCEPTION_NAMES:
         category = ErrorCategory.CONFIG
     elif isinstance(exc, ProvisionerError):
         category = (
@@ -427,6 +455,41 @@ def classify_exception(exc: BaseException) -> ClassifiedError:
     )
 
 
+def classify_launch_exception(exc: BaseException) -> ClassifiedError:
+    """Classify a call *after* entering LaunchInstance, not a safe read-only call.
+
+    Transport failures, generic 5xx, authentication/signing ambiguity, invalid
+    retry tokens and unrecognised failures cannot prove non-acceptance. Even a
+    subsequent empty list does not prove that an asynchronous launch never landed.
+    Only narrow explicit service rejections may release the pending gate.
+    """
+    classified = classify_exception(exc)
+    # An explicit invalid-token signal outranks message/status heuristics:
+    # it cannot establish that an earlier use of this identity was rejected.
+    if classified.code == "InvalidatedRetryToken":
+        return replace(classified, category=ErrorCategory.UNKNOWN, retryable=False)
+    explicit_rejection = (
+        classified.category is ErrorCategory.CAPACITY
+        or (classified.category is ErrorCategory.THROTTLE and classified.status == 429)
+        or (
+            classified.status is not None
+            and 400 <= classified.status < 500
+            and classified.category
+            in {
+                ErrorCategory.PERMISSION,
+                ErrorCategory.NOT_FOUND,
+                ErrorCategory.QUOTA,
+                ErrorCategory.BILLING,
+                ErrorCategory.INVALID_REQUEST,
+                ErrorCategory.CONFLICT,
+            }
+        )
+    )
+    if explicit_rejection:
+        return classified
+    return replace(classified, category=ErrorCategory.UNKNOWN, retryable=False)
+
+
 def describe_category(category: ErrorCategory) -> str:
     """Return a one-line, user-facing explanation of a category."""
     return _CATEGORY_HELP.get(category, "Unrecognised failure; treated as fatal.")
@@ -443,7 +506,8 @@ _CATEGORY_HELP: Final[dict[ErrorCategory, str]] = {
     ErrorCategory.TRANSIENT: "A transient network or service error. Retrying shortly.",
     ErrorCategory.TIMEOUT: (
         "The request timed out. An instance may still have been created, so the "
-        "provisioner reconciles against the Compute API before trying again."
+        "provisioner must reconcile against the Compute API. An unresolved launch "
+        "stops without another attempt."
     ),
     ErrorCategory.AUTH: (
         "Authentication failed. Check the API key fingerprint, key file, and user "
@@ -469,8 +533,8 @@ _CATEGORY_HELP: Final[dict[ErrorCategory, str]] = {
     ErrorCategory.CONFIG: "The local OCI SDK configuration or private key could not be used.",
     ErrorCategory.RETRY_TOKEN_INVALID: (
         "OCI rejected the idempotency token, which means an earlier request did reach "
-        "the service. The provisioner checks whether an instance already exists before "
-        "issuing a new one."
+        "the service. Stop and reconcile the original request; do not rotate an "
+        "unresolved launch token."
     ),
     ErrorCategory.UNKNOWN: (
         "An unrecognised error. The provisioner stops rather than retry blindly."

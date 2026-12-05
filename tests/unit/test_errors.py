@@ -16,7 +16,9 @@ from oci.exceptions import ServiceError
 from oci_capacity_provisioner.errors import (
     ConfigError,
     ErrorCategory,
+    RequestOutcomeUnknown,
     classify_exception,
+    classify_launch_exception,
     describe_category,
 )
 
@@ -231,3 +233,52 @@ def test_service_error_with_no_message_does_not_crash():
 def test_every_category_has_an_explanation():
     for category in ErrorCategory:
         assert describe_category(category)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError("timeout"),
+        ConnectionResetError("reset"),
+        RuntimeError("unrecognised"),
+        service_error(500, "InternalError", "generic server failure"),
+        service_error(503, "ServiceUnavailable", "upstream uncertain"),
+        service_error(401, "NotAuthenticated", "ambiguous after send"),
+        service_error(409, "InvalidatedRetryToken", "earlier request"),
+        service_error(500, "UnknownCode", "Out of host capacity"),
+        service_error(500, "InvalidParameter", "contradictory 5xx"),
+    ],
+)
+def test_post_send_uncertainty_is_unknown_and_never_retryable(error):
+    classified = classify_launch_exception(error)
+    assert classified.category is ErrorCategory.UNKNOWN
+    assert not classified.retryable
+    assert classified.needs_reconciliation
+
+
+@pytest.mark.parametrize(
+    ("error", "category"),
+    [
+        (service_error(500, "InternalError", "Out of host capacity"), ErrorCategory.CAPACITY),
+        (service_error(429, "TooManyRequests", "slow down"), ErrorCategory.THROTTLE),
+        (service_error(403, "NotAuthorized", "denied"), ErrorCategory.PERMISSION),
+        (service_error(400, "LimitExceeded", "quota"), ErrorCategory.QUOTA),
+    ],
+)
+def test_only_explicit_rejections_release_pending(error, category):
+    assert classify_launch_exception(error).category is category
+
+
+def test_unknown_outcome_exception_retains_nonzero_exit_and_category():
+    error = RequestOutcomeUnknown()
+    assert error.exit_code != 0
+    assert error.remedy
+    assert classify_exception(error).category is ErrorCategory.UNKNOWN
+
+
+@pytest.mark.parametrize("status", [400, 409, 429, 500])
+def test_invalid_token_outranks_billing_and_throttle_hints(status):
+    error = service_error(status, "InvalidatedRetryToken", "account upgrade billing subscription")
+    classified = classify_launch_exception(error)
+    assert classified.category is ErrorCategory.UNKNOWN
+    assert not classified.retryable

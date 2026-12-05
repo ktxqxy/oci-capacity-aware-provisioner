@@ -74,7 +74,7 @@ VNIC_WAIT_TIMEOUT_SECONDS: Final = 300
 # ---------------------------------------------------------------------------
 DEFAULT_CONFIG_FILENAME: Final = "config.toml"
 DEFAULT_LOG_PATH: Final = "./logs/provisioner.jsonl"
-STATE_SCHEMA_VERSION: Final = 1
+STATE_SCHEMA_VERSION: Final = 2
 STATE_FILENAME: Final = "state.json"
 LOCK_FILENAME: Final = "provisioner.lock"
 

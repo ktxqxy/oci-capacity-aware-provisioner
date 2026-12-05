@@ -32,6 +32,7 @@ from oci_capacity_provisioner.testing import FakeOciGateway, Scenario
 # class of bug instead of leaving it to CI.
 os.environ["FORCE_COLOR"] = "1"
 
+EXAMPLE_TENANCY = "ocid1.tenancy.oc1..aaaaaaaaexampletenancy"
 EXAMPLE_COMPARTMENT = "ocid1.compartment.oc1..aaaaaaaaexamplecompartment"
 EXAMPLE_SUBNET = "ocid1.subnet.oc1.iad.aaaaaaaaexamplesubnet"
 EXAMPLE_IMAGE = "ocid1.image.oc1.iad.aaaaaaaaexampleimage"
@@ -60,6 +61,7 @@ def _isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> It
     monkeypatch.setenv(ENV_STATE_DIR, str(tmp_path / "state"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config-home"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state-home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     for leaked in (
         "OCI_PROFILE",
         "OCI_REGION",
@@ -70,6 +72,22 @@ def _isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> It
         "OCI_CAPACITY_WEBHOOK_URL",
         "OCI_CAPACITY_CONFIG",
         "OCI_CAPACITY_FAKE_SCENARIO",
+        "OCI_CONFIG_FILE",
+        "OCI_CONFIG_FILE_LOCATION",
+        "OCI_CONFIG_PROFILE",
+        "OCI_EXPECTED_TENANCY_ID",
+        "OCI_CLI_CONFIG_FILE",
+        "OCI_CLI_KEY_FILE",
+        "OCI_CLI_KEY_CONTENT",
+        "OCI_CLI_SECURITY_TOKEN_FILE",
+        "OCI_CLI_AUTH",
+        "OCI_CLI_ENDPOINT",
+        "OCI_CLI_USER",
+        "OCI_CLI_TENANCY",
+        "OCI_CLI_FINGERPRINT",
+        "OCI_CLI_PASSPHRASE",
+        "OCI_CAPACITY_RUN_INTEGRATION",
+        "OCI_CAPACITY_RUN_MUTATION",
     ):
         monkeypatch.delenv(leaked, raising=False)
     yield
@@ -83,10 +101,13 @@ def ssh_key_path(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def config_document(ssh_key_path: Path) -> dict:
+def config_document(ssh_key_path: Path, tmp_path: Path) -> dict:
     return {
         "oci": {
             "profile": "DEFAULT",
+            "expected_tenancy_id": EXAMPLE_TENANCY,
+            # Nonexistent, dedicated fake path: no credentials are needed/read.
+            "config_file": str(tmp_path / "private" / "oci" / "fake-config"),
             "region": "us-ashburn-1",
             "compartment_id": EXAMPLE_COMPARTMENT,
             "subnet_id": EXAMPLE_SUBNET,
@@ -118,6 +139,7 @@ def state_store(tmp_path: Path) -> StateStore:
 @pytest.fixture
 def scenario() -> Scenario:
     return Scenario(
+        tenancy_id=EXAMPLE_TENANCY,
         compartment_id=EXAMPLE_COMPARTMENT,
         subnet_id=EXAMPLE_SUBNET,
         image_id=EXAMPLE_IMAGE,

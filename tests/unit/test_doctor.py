@@ -2,15 +2,61 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+from dataclasses import replace
 from typing import Any
 
 import pytest
 
+from oci_capacity_provisioner import doctor
 from oci_capacity_provisioner.config import build_config
 from oci_capacity_provisioner.doctor import run_doctor
-from oci_capacity_provisioner.models import CheckStatus
+from oci_capacity_provisioner.models import CheckResult, CheckStatus
 from oci_capacity_provisioner.testing import FakeOciGateway, Scenario
-from tests.conftest import AD1, AD2, AD3, EXAMPLE_COMPARTMENT, EXAMPLE_SUBNET
+from tests.conftest import AD1, AD2, AD3, EXAMPLE_COMPARTMENT, EXAMPLE_IMAGE, EXAMPLE_SUBNET
+
+FAKE_TENANCY = "ocid1.tenancy.oc1..aaaaaaaaexampletenancy"
+
+
+@pytest.fixture
+def config_document(config_document: dict) -> dict:
+    """Module-local online fixture; never load or alter a real OCI profile."""
+    document = deepcopy(config_document)
+    document["oci"]["expected_tenancy_id"] = FAKE_TENANCY
+    document["oci"]["config_file"] = "/nonexistent/doctor-dedicated-oci-fixture"
+    document["image"]["image_id"] = EXAMPLE_IMAGE
+    return document
+
+
+@pytest.fixture(autouse=True)
+def _synthetic_runtime_and_platform_evidence(monkeypatch):
+    """Supply explicit fake platform evidence, not a production gateway default."""
+    monkeypatch.setattr(
+        doctor,
+        "check_runtime",
+        lambda: [
+            CheckResult("python.version", CheckStatus.PASS, "synthetic Python 3.12+"),
+            CheckResult("oci.sdk", CheckStatus.PASS, "synthetic SDK availability"),
+        ],
+    )
+    original_get_image = FakeOciGateway.get_image
+    original_list_images = FakeOciGateway.list_images
+
+    def get_image(self, image_id):
+        return replace(
+            original_get_image(self, image_id),
+            lifecycle_state="AVAILABLE",
+            is_platform_image=True,
+        )
+
+    def list_images(self, compartment_id, **kwargs):
+        return [
+            replace(image, lifecycle_state="AVAILABLE", is_platform_image=True)
+            for image in original_list_images(self, compartment_id, **kwargs)
+        ]
+
+    monkeypatch.setattr(FakeOciGateway, "get_image", get_image)
+    monkeypatch.setattr(FakeOciGateway, "list_images", list_images)
 
 
 def result_for(report, name: str):
@@ -40,6 +86,8 @@ def test_healthy_environment_passes(config):
     assert result_for(report, "image.resolution").status is CheckStatus.PASS
     assert report.resolved_image is not None
     assert report.availability_domains == [AD1, AD2, AD3]
+    assert report.region_availability_domains == [AD1, AD2, AD3]
+    assert result_for(report, "image.provenance").status is CheckStatus.PASS
 
 
 def test_offline_mode_skips_network_checks(config):
@@ -173,8 +221,8 @@ def test_unmeasurable_usage_fails_closed(config):
     assert not report.ok
 
 
-def test_existing_same_named_instance_warns_rather_than_fails(config):
-    """`launch` treats it as a safe no-op, so it must not block the command."""
+def test_existing_same_named_instance_fails_without_identity_proof(config):
+    """Name/specification alone cannot identify a safe no-op."""
     gateway = FakeOciGateway(
         scenario_with(
             instances=[
@@ -191,11 +239,10 @@ def test_existing_same_named_instance_warns_rather_than_fails(config):
         )
     )
     report = run_doctor(config, gateway)
-    assert result_for(report, "duplicate.instance").status is CheckStatus.WARN
-    # The projection must not fail just because the existing instance uses the
-    # allowance: `launch` is going to be a no-op.
-    assert result_for(report, "allowance.projection").status is CheckStatus.SKIP
-    assert report.ok
+    assert result_for(report, "duplicate.instance").status is CheckStatus.FAIL
+    # Even matching names/specification cannot bypass the additional-launch projection.
+    assert result_for(report, "allowance.projection").status is CheckStatus.FAIL
+    assert not report.ok
 
 
 # ---------------------------------------------------------------------------
@@ -313,3 +360,120 @@ def test_unlistable_gateways_are_reported_as_unconfirmed_not_absent(config):
     check = result_for(report, "network.internet_route")
     assert check.status is CheckStatus.WARN
     assert report.ok, "an unconfirmable route must not block the launch"
+
+
+@pytest.mark.parametrize("field", ["expected_tenancy_id", "config_file"])
+def test_missing_identity_fields_deny_online_before_gateway_reads(config, field, monkeypatch):
+    gateway = FakeOciGateway(scenario_with())
+    setattr(config.oci, field, "")
+
+    def forbidden():
+        raise AssertionError("identity gate must fail before the gateway read")
+
+    monkeypatch.setattr(gateway, "get_home_region", forbidden)
+    report = run_doctor(config, gateway)
+    assert not report.ok
+    assert result_for(report, "oci.task_identity").status is CheckStatus.FAIL
+    assert result_for(report, "oci.online").status is CheckStatus.SKIP
+    assert result_for(report, "network.subnet") is None
+
+
+@pytest.mark.parametrize("field", ["expected_tenancy_id", "config_file"])
+def test_missing_online_identity_fields_do_not_reject_offline(config, field):
+    setattr(config.oci, field, "")
+    report = run_doctor(config, None)
+    assert report.ok
+    assert result_for(report, "oci.online").status is CheckStatus.SKIP
+
+
+@pytest.mark.parametrize("home", [None, "", "eu-frankfurt-1", "UNKNOWN_ENUM_VALUE"])
+def test_home_region_unknown_or_mismatch_is_failure(config, home, monkeypatch):
+    gateway = FakeOciGateway(scenario_with())
+    monkeypatch.setattr(gateway, "get_home_region", lambda: home)
+    report = run_doctor(config, gateway)
+    assert not report.ok
+    assert result_for(report, "oci.home_region").status is CheckStatus.FAIL
+    assert result_for(report, "network.subnet") is None
+
+
+def test_failed_home_lookup_is_not_warning(config, monkeypatch):
+    gateway = FakeOciGateway(scenario_with())
+
+    def denied():
+        raise RuntimeError("synthetic-sensitive-message")
+
+    monkeypatch.setattr(gateway, "get_home_region", denied)
+    report = run_doctor(config, gateway)
+    assert result_for(report, "oci.home_region").status is CheckStatus.FAIL
+    assert "synthetic-sensitive-message" not in result_for(report, "oci.home_region").detail
+
+
+def test_compartment_enumeration_failure_is_not_green(config, monkeypatch):
+    gateway = FakeOciGateway(scenario_with())
+
+    def denied(*_args, **_kwargs):
+        raise RuntimeError("fixture permission denied")
+
+    monkeypatch.setattr(gateway, "list_compartments", denied)
+    report = run_doctor(config, gateway)
+    assert not report.ok
+    assert result_for(report, "allowance.scope").status is CheckStatus.FAIL
+    assert result_for(report, "allowance.projection") is None
+
+
+def test_child_resource_read_failure_is_not_green(config, monkeypatch):
+    gateway = FakeOciGateway(scenario_with())
+    original = gateway.list_instances
+
+    def denied(target, **kwargs):
+        if target == EXAMPLE_COMPARTMENT:
+            raise RuntimeError("fixture child permission denied")
+        return original(target, **kwargs)
+
+    monkeypatch.setattr(gateway, "list_instances", denied)
+    report = run_doctor(config, gateway)
+    assert not report.ok
+    assert result_for(report, "allowance.measurement").status is CheckStatus.FAIL
+
+
+def test_unenumerated_selected_child_is_not_green(config):
+    config.oci.compartment_id = "ocid1.compartment.oc1..aaaaaaaamissingfixture"
+    report = run_doctor(config, FakeOciGateway(scenario_with()))
+    assert not report.ok
+    assert result_for(report, "allowance.scope").status is CheckStatus.FAIL
+
+
+def test_doctor_uses_all_region_ads_with_launch_subset(config, monkeypatch):
+    config.retry.availability_domains = [AD1]
+    gateway = FakeOciGateway(scenario_with())
+    seen = []
+
+    def volumes(target, domains):
+        seen.append((target, tuple(domains)))
+        return []
+
+    monkeypatch.setattr(gateway, "list_volumes", volumes)
+    report = run_doctor(config, gateway)
+    assert report.ok
+    assert report.availability_domains == [AD1]
+    assert report.region_availability_domains == [AD1, AD2, AD3]
+    assert (EXAMPLE_COMPARTMENT, (AD1, AD2, AD3)) in seen
+    assert (FAKE_TENANCY, (AD1, AD2, AD3)) in seen
+
+
+def test_unknown_image_provenance_is_failure(config, monkeypatch):
+    gateway = FakeOciGateway(scenario_with())
+    original = gateway.get_image
+    monkeypatch.setattr(
+        gateway, "get_image", lambda image_id: replace(original(image_id), is_platform_image=None)
+    )
+    report = run_doctor(config, gateway)
+    assert not report.ok
+    assert result_for(report, "image.resolution").status is CheckStatus.FAIL
+    assert report.resolved_image is None
+
+
+def test_future_image_limitations_are_visible(config):
+    report = run_doctor(config, FakeOciGateway(scenario_with()))
+    assert result_for(report, "image.future_validation").status is CheckStatus.WARN
+    assert "fixed OCID" in result_for(report, "image.future_validation").remedy

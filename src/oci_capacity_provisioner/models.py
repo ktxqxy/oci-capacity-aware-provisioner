@@ -46,6 +46,10 @@ class OciSection(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     profile: str = "DEFAULT"
+    # Optional at parse time for offline/legacy configurations. Online task
+    # guardrails require both explicitly; never fall back to ~/.oci/config.
+    expected_tenancy_id: str = ""
+    config_file: str = ""
     region: str = ""
     compartment_id: str = ""
     subnet_id: str = ""
@@ -77,10 +81,10 @@ class OciSection(BaseModel):
 class ImageSection(BaseModel):
     """How to pick the boot image.
 
-    Leaving ``image_id`` empty is the recommended setup: the resolver queries the
-    Compute API for the newest platform image matching the OS/version that is
-    also compatible with ``VM.Standard.A1.Flex``, which keeps the config portable
-    across regions.
+    The general resolver can discover an image when ``image_id`` is empty.
+    The task guard additionally requires verified official standard Ubuntu
+    24.04 ARM64 provenance and a fixed resolved ID before creation. Discovery
+    must never silently change that ID during retries.
     """
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -292,13 +296,24 @@ class AvailabilityDomain:
 
 @dataclass(frozen=True, slots=True)
 class ResolvedImage:
-    """A boot image that has been verified as usable for the target shape."""
+    """Image facts, not an implicit assertion of official platform provenance.
+
+    ``is_platform_image`` is tri-state evidence supplied by the gateway after
+    authoritative platform-catalog/ownership verification. A display name,
+    empty owner, user config, or A1 compatibility alone must NOT set it to True.
+    Missing SDK projection/evidence stays None and the task image guard refuses
+    it. OCI Image has no dedicated authoritative architecture field: the task
+    combines a strict standard-ARM name with a separate A1 compatibility read.
+    """
 
     id: str
     display_name: str
     operating_system: str
     operating_system_version: str
     time_created: datetime | None = None
+    compartment_id: str | None = None
+    lifecycle_state: str | None = None
+    is_platform_image: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,7 +366,16 @@ class InternetRouteStatus:
 
 @dataclass(frozen=True, slots=True)
 class InstanceInfo:
-    """An existing compute instance, as seen by duplicate detection and status."""
+    """Compute facts; name/specification alone do not prove task ownership.
+
+    Preserve missing/invalid SDK allocations as a non-finite sentinel (NaN),
+    never measured zero. Live A1 allocation must be finite and strictly
+    positive before usage arithmetic. Other shapes do not contribute A1 usage.
+
+    Optional provenance fields must come from authoritative instance, boot
+    volume, VNIC and metadata reads, never from the requested configuration.
+    Defaults deliberately remain None rather than fabricated zero/False.
+    """
 
     id: str
     display_name: str
@@ -362,6 +386,12 @@ class InstanceInfo:
     memory_in_gbs: float
     time_created: datetime | None = None
     fault_domain: str | None = None
+    image_id: str | None = None
+    compartment_id: str | None = None
+    subnet_id: str | None = None
+    boot_volume_gb: float | None = None
+    assign_public_ip: bool | None = None
+    ssh_public_key_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

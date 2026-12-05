@@ -145,12 +145,13 @@ class AvailabilityDomainRotation:
         When the capacity report supplies a ``preferred`` order it wins outright;
         the rotation offset only governs the fallback order.
         """
-        if preferred:
-            known = [domain for domain in preferred if domain in self._domains]
-            missing = [domain for domain in self._domains if domain not in known]
-            return known + missing
         count = len(self._domains)
-        return [self._domains[(self._offset + index) % count] for index in range(count)]
+        fallback = [self._domains[(self._offset + index) % count] for index in range(count)]
+        if preferred:
+            known = list(dict.fromkeys(domain for domain in preferred if domain in self._domains))
+            if known:
+                return known + [domain for domain in fallback if domain not in known]
+        return fallback
 
     def advance(self) -> None:
         """Shift the starting domain for the next round."""
